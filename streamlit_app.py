@@ -6,7 +6,9 @@ Bobot model (best_model.pt) diunduh otomatis dari Hugging Face: rexsais12/ringka
 import html
 import os
 import re
+import traceback
 import zipfile
+from html.parser import HTMLParser
 
 import numpy as np
 import streamlit as st
@@ -179,7 +181,7 @@ def summarize(text, k):
 SAMPAH_RE = re.compile(
     r"^(baca juga|baca selengkapnya|simak juga|lihat juga|tonton juga|advertisement|scroll to continue|"
     r"artikel ini telah|dapatkan update|ikuti kami|follow|klik di sini|editor\s*:|penulis\s*:|sumber\s*:|"
-    r"copyright|©|dilarang keras|dilarang mengambil|pewarta\s*:|redaktur\s*:|halaman selanjutnya|selanjutnya\s*>|\(\w{2,4}/\w{2,4}\))", re.I)
+    r"copyright|©|dilarang keras|dilarang mengambil|penerjemah\s*:|anda menyukai|apakah anda|pewarta\s*:|redaktur\s*:|halaman selanjutnya|selanjutnya\s*>|\(\w{2,4}/\w{2,4}\))", re.I)
 DATELINE_RE = re.compile(
     r"^\s*(?:[A-Z][\w .]{0,30}?,?\s*)?(?:\([^)]{2,30}\)|(?:KOMPAS|Liputan6|CNN Indonesia|CNBC Indonesia|"
     r"detik\w*|Tempo|ANTARA|Tribun\w*|Okezone|Suara\.com|VIVA|merdeka\.com)[\w .]*?(?:,\s*[A-Z][\w ]{1,25}?)?)\s*[-–—:]+\s*", re.I)
@@ -187,41 +189,108 @@ UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like
       "Chrome/131.0 Safari/537.36")
 
 
+class _ParagrafParser(HTMLParser):
+    """Cadangan tanpa library tambahan: ambil teks <p> (utamakan yang di dalam <article>) dan judul halaman."""
+    LEWATI = {"script", "style", "noscript", "nav", "footer", "aside", "figure", "figcaption", "form", "button"}
+
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.lewati = 0
+        self.dalam_article = 0
+        self.p = None
+        self.par_article, self.par_lain = [], []
+        self.judul_meta, self.judul_title, self.situs = "", "", ""
+        self._di_title = False
+
+    def handle_starttag(self, tag, attrs):
+        a = dict(attrs)
+        if tag in self.LEWATI:
+            self.lewati += 1
+        elif tag == "article":
+            self.dalam_article += 1
+        elif tag == "p" and not self.lewati:
+            self.p = []
+        elif tag == "br" and self.p is not None:
+            self.p.append(" ")
+        elif tag == "title":
+            self._di_title = True
+        elif tag == "meta":
+            prop = (a.get("property") or a.get("name") or "").lower()
+            if prop == "og:title" and a.get("content"):
+                self.judul_meta = a["content"]
+            elif prop == "og:site_name" and a.get("content"):
+                self.situs = a["content"]
+
+    def handle_endtag(self, tag):
+        if tag in self.LEWATI and self.lewati:
+            self.lewati -= 1
+        elif tag == "article" and self.dalam_article:
+            self.dalam_article -= 1
+        elif tag == "p" and self.p is not None:
+            t = re.sub(r"\s+", " ", "".join(self.p)).strip()
+            (self.par_article if self.dalam_article else self.par_lain).append(t)
+            self.p = None
+        elif tag == "title":
+            self._di_title = False
+
+    def handle_data(self, data):
+        if self.p is not None and not self.lewati:
+            self.p.append(data)
+        elif self._di_title:
+            self.judul_title += data
+
+
+def _ekstrak(halaman, url):
+    """Kembalikan (judul, situs, daftar paragraf). Pakai trafilatura bila ada, jika gagal pakai parser cadangan."""
+    try:
+        import trafilatura
+        teks = trafilatura.extract(halaman, url=url, include_comments=False, include_tables=False,
+                                   favor_precision=True, deduplicate=True) or ""
+        meta = trafilatura.extract_metadata(halaman, default_url=url)
+        paragraf = teks.splitlines()
+        if sum(len(b.split()) for b in paragraf) >= 40:
+            return ((meta.title or "") if meta else ""), ((meta.sitename or "") if meta else ""), paragraf
+    except Exception:
+        traceback.print_exc()   # tercatat di log Streamlit (Manage app)
+    pp = _ParagrafParser()
+    pp.feed(halaman)
+    paragraf = pp.par_article if sum(len(b.split()) for b in pp.par_article) >= 40 else pp.par_lain + pp.par_article
+    return (pp.judul_meta or pp.judul_title).strip(), pp.situs, paragraf
+
+
 @st.cache_data(ttl=3600, show_spinner=False)
 def ambil_artikel(url):
     """Kembalikan (judul, situs, teks). Melempar ValueError dengan pesan yang ramah bila gagal."""
     import requests
-    import trafilatura
 
     url = url.strip()
     if not re.match(r"^https?://", url):
         url = "https://" + url
     try:
-        r = requests.get(url, headers={"User-Agent": UA, "Accept-Language": "id-ID,id;q=0.9,en;q=0.5"},
-                         timeout=20)
-    except requests.RequestException:
-        raise ValueError("Situs tidak bisa dihubungi. Periksa link-nya, atau salin teks beritanya secara manual.")
-    if r.status_code in (401, 402, 403, 429):
-        raise ValueError(f"Situs menolak akses otomatis (kode {r.status_code}). Salin teks beritanya secara manual.")
+        r = requests.get(url, headers={"User-Agent": UA, "Accept-Language": "id-ID,id;q=0.9,en;q=0.5",
+                                       "Accept": "text/html,application/xhtml+xml"}, timeout=20)
+    except requests.RequestException as e:
+        raise ValueError(f"Situs tidak bisa dihubungi dari server ({type(e).__name__}). "
+                         "Salin teks beritanya secara manual.")
+    if r.status_code in (401, 402, 403, 429, 451):
+        raise ValueError(f"Situs menolak akses dari server aplikasi (kode {r.status_code}). "
+                         "Coba situs lain, atau salin teks beritanya secara manual.")
     if r.status_code >= 400:
         raise ValueError(f"Halaman tidak ditemukan (kode {r.status_code}).")
     if not r.encoding or r.encoding.lower() == "iso-8859-1":
         r.encoding = r.apparent_encoding
-    halaman = r.text
-    teks = trafilatura.extract(halaman, url=url, include_comments=False, include_tables=False,
-                               favor_precision=True, deduplicate=True) or ""
-    baris = [b.strip() for b in teks.splitlines()]
+    judul, situs, paragraf = _ekstrak(r.text, url)
+    baris = [b.strip() for b in paragraf]
     baris = [b for b in baris if len(b.split()) >= 4 and not SAMPAH_RE.match(b)]
     teks = " ".join(baris)
-    meta = trafilatura.extract_metadata(halaman, default_url=url)
-    judul = (meta.title if meta and meta.title else "").strip()
+    judul = judul.strip()
     if judul and teks.startswith(judul):
         teks = teks[len(judul):].strip()       # judul kadang ikut terbawa di awal teks
     teks = DATELINE_RE.sub("", teks, count=1)   # "Jakarta (ANTARA) -", "KOMPAS.com -", dst.
     if len(split_sentences(teks)) < 2:
         raise ValueError("Isi berita tidak terbaca dari halaman ini (mungkin butuh login, berbayar, "
                          "atau dimuat dengan JavaScript). Salin teks beritanya secara manual.")
-    situs = (meta.sitename if meta and meta.sitename else re.sub(r"^https?://(www\.)?([^/]+).*", r"\2", url))
+    situs = situs or re.sub(r"^https?://(www\.)?([^/]+).*", r"\2", url)
     return judul, situs, teks
 
 
@@ -237,8 +306,10 @@ def proses_link():
     except ValueError as e:
         st.session_state.galat_link = str(e)
         return
-    except Exception:
-        st.session_state.galat_link = "Gagal membaca halaman ini. Salin teks beritanya secara manual."
+    except Exception as e:
+        traceback.print_exc()
+        st.session_state.galat_link = (f"Gagal membaca halaman ini ({type(e).__name__}: {str(e)[:120]}). "
+                                       "Salin teks beritanya secara manual.")
         return
     st.session_state.teks = teks
     st.session_state.sumber = (judul, situs, url)
