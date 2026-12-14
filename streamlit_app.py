@@ -13,7 +13,13 @@ import streamlit as st
 import torch
 import torch.nn as nn
 from huggingface_hub import hf_hub_download, list_repo_files
-from transformers import AutoModel, AutoTokenizer
+try:
+    from transformers import AutoModel, AutoTokenizer
+except ImportError:
+    # transformers dimuat "lazy"; bila dua sesi pertama berjalan bersamaan, import bisa gagal sesaat -> coba lagi
+    import time
+    time.sleep(3)
+    from transformers import AutoModel, AutoTokenizer
 
 MODEL_REPO = "rexsais12/ringkasan-indobert"
 BASE_MODEL = "indobenchmark/indobert-base-p1"
@@ -166,6 +172,79 @@ def summarize(text, k):
     return sents, probs, chosen, n
 
 
+
+# ---------------------------------------------------------------------------
+# Ambil artikel dari link (situs berita apa pun)
+# ---------------------------------------------------------------------------
+SAMPAH_RE = re.compile(
+    r"^(baca juga|baca selengkapnya|simak juga|lihat juga|tonton juga|advertisement|scroll to continue|"
+    r"artikel ini telah|dapatkan update|ikuti kami|follow|klik di sini|editor\s*:|penulis\s*:|sumber\s*:|"
+    r"copyright|©|dilarang keras|dilarang mengambil|pewarta\s*:|redaktur\s*:|halaman selanjutnya|selanjutnya\s*>|\(\w{2,4}/\w{2,4}\))", re.I)
+DATELINE_RE = re.compile(
+    r"^\s*(?:[A-Z][\w .]{0,30}?,?\s*)?(?:\([^)]{2,30}\)|(?:KOMPAS|Liputan6|CNN Indonesia|CNBC Indonesia|"
+    r"detik\w*|Tempo|ANTARA|Tribun\w*|Okezone|Suara\.com|VIVA|merdeka\.com)[\w .]*?(?:,\s*[A-Z][\w ]{1,25}?)?)\s*[-–—:]+\s*", re.I)
+UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) "
+      "Chrome/131.0 Safari/537.36")
+
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def ambil_artikel(url):
+    """Kembalikan (judul, situs, teks). Melempar ValueError dengan pesan yang ramah bila gagal."""
+    import requests
+    import trafilatura
+
+    url = url.strip()
+    if not re.match(r"^https?://", url):
+        url = "https://" + url
+    try:
+        r = requests.get(url, headers={"User-Agent": UA, "Accept-Language": "id-ID,id;q=0.9,en;q=0.5"},
+                         timeout=20)
+    except requests.RequestException:
+        raise ValueError("Situs tidak bisa dihubungi. Periksa link-nya, atau salin teks beritanya secara manual.")
+    if r.status_code in (401, 402, 403, 429):
+        raise ValueError(f"Situs menolak akses otomatis (kode {r.status_code}). Salin teks beritanya secara manual.")
+    if r.status_code >= 400:
+        raise ValueError(f"Halaman tidak ditemukan (kode {r.status_code}).")
+    if not r.encoding or r.encoding.lower() == "iso-8859-1":
+        r.encoding = r.apparent_encoding
+    halaman = r.text
+    teks = trafilatura.extract(halaman, url=url, include_comments=False, include_tables=False,
+                               favor_precision=True, deduplicate=True) or ""
+    baris = [b.strip() for b in teks.splitlines()]
+    baris = [b for b in baris if len(b.split()) >= 4 and not SAMPAH_RE.match(b)]
+    teks = " ".join(baris)
+    meta = trafilatura.extract_metadata(halaman, default_url=url)
+    judul = (meta.title if meta and meta.title else "").strip()
+    if judul and teks.startswith(judul):
+        teks = teks[len(judul):].strip()       # judul kadang ikut terbawa di awal teks
+    teks = DATELINE_RE.sub("", teks, count=1)   # "Jakarta (ANTARA) -", "KOMPAS.com -", dst.
+    if len(split_sentences(teks)) < 2:
+        raise ValueError("Isi berita tidak terbaca dari halaman ini (mungkin butuh login, berbayar, "
+                         "atau dimuat dengan JavaScript). Salin teks beritanya secara manual.")
+    situs = (meta.sitename if meta and meta.sitename else re.sub(r"^https?://(www\.)?([^/]+).*", r"\2", url))
+    return judul, situs, teks
+
+
+def proses_link():
+    st.session_state.pop("sumber", None)
+    st.session_state.pop("galat_link", None)
+    url = st.session_state.get("url", "").strip()
+    if not url:
+        st.session_state.galat_link = "Masukkan link berita dulu."
+        return
+    try:
+        judul, situs, teks = ambil_artikel(url)
+    except ValueError as e:
+        st.session_state.galat_link = str(e)
+        return
+    except Exception:
+        st.session_state.galat_link = "Gagal membaca halaman ini. Salin teks beritanya secara manual."
+        return
+    st.session_state.teks = teks
+    st.session_state.sumber = (judul, situs, url)
+    st.session_state.auto_ringkas = True
+
+
 # ---------------------------------------------------------------------------
 # Halaman
 # ---------------------------------------------------------------------------
@@ -182,7 +261,7 @@ st.markdown(
     '<div class="masthead"><span>Demo Penelitian · Deep Learning</span>'
     "<span>Teknik Informatika · Universitas Trunojoyo Madura</span></div>"
     '<div class="judul">Ringkasan Berita dengan IndoBERT</div>'
-    '<div class="dek">Tempel sebuah berita berbahasa Indonesia. Model menilai setiap kalimat, '
+    '<div class="dek">Tempel teks berita atau masukkan link berita berbahasa Indonesia. Model menilai setiap kalimat, '
     "lalu memilih kalimat yang paling mewakili isi berita sebagai ringkasan.</div>",
     unsafe_allow_html=True,
 )
@@ -193,13 +272,28 @@ if "teks" not in st.session_state:
 kiri, kanan = st.columns([1.05, 1], gap="large")
 
 with kiri:
-    st.markdown('<div class="kicker">Teks berita</div>', unsafe_allow_html=True)
-    st.text_area("Teks berita", key="teks", height=300, label_visibility="collapsed",
+    st.markdown('<div class="kicker">Dari link berita</div>', unsafe_allow_html=True)
+    u1, u2 = st.columns([3, 1.25])
+    u1.text_input("Link berita", key="url", label_visibility="collapsed",
+                  placeholder="https://... (Kompas, Detik, Liputan6, CNN Indonesia, dll.)")
+    u2.button("Ambil & ringkas", width="stretch", on_click=proses_link)
+    if st.session_state.get("galat_link"):
+        st.warning(st.session_state.galat_link)
+    sumber = st.session_state.get("sumber")
+    if sumber and sumber[2]:
+        st.markdown(f'<p class="catatan">Diambil dari <b>{html.escape(sumber[1] or "")}</b>: '
+                    f'<a href="{html.escape(sumber[2])}" target="_blank">{html.escape(sumber[0] or sumber[2])}</a></p>',
+                    unsafe_allow_html=True)
+
+    st.markdown('<div class="kicker" style="margin-top:.6rem">Atau tempel teks berita</div>', unsafe_allow_html=True)
+    st.text_area("Teks berita", key="teks", height=260, label_visibility="collapsed",
                  placeholder="Tempel teks berita di sini (minimal 3 kalimat)...")
     c1, c2, c3 = st.columns([1.2, 1, 1.4])
     k = c3.selectbox("Jumlah kalimat", [1, 2, 3, 4, 5], index=1)
     jalan = c1.button("Ringkas berita", type="primary", width="stretch")
-    c2.button("Pakai contoh", width="stretch", on_click=lambda: st.session_state.update(teks=CONTOH))
+    c2.button("Pakai contoh", width="stretch",
+              on_click=lambda: st.session_state.update(teks=CONTOH, sumber=None, galat_link=None))
+    jalan = jalan or st.session_state.pop("auto_ringkas", False)
 
 with kanan:
     st.markdown('<div class="kicker">Ringkasan</div>', unsafe_allow_html=True)
