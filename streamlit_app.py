@@ -6,12 +6,13 @@ Bobot model (best_model.pt) diunduh otomatis dari Hugging Face: rexsais12/ringka
 import html
 import os
 import re
+import zipfile
 
 import numpy as np
 import streamlit as st
 import torch
 import torch.nn as nn
-from huggingface_hub import hf_hub_download
+from huggingface_hub import hf_hub_download, list_repo_files
 from transformers import AutoModel, AutoTokenizer
 
 MODEL_REPO = "rexsais12/ringkasan-indobert"
@@ -75,11 +76,30 @@ class IndoBertSum(nn.Module):
         return self.head(self.drop(sv)).squeeze(-1)
 
 
+def download_weights():
+    """Cari file bobot di repo HF (best_model.pt / .zip / .bin), unduh, dan ekstrak bila berupa ZIP biasa."""
+    token = os.getenv("HF_TOKEN")
+    files = list_repo_files(MODEL_REPO, token=token)
+    kandidat = [f for f in files if f.endswith((".pt", ".pth", ".bin", ".zip"))]
+    if not kandidat:
+        raise FileNotFoundError(f"Tidak ada file model (.pt/.zip) di {MODEL_REPO}. Isi repo: {files}")
+    nama = sorted(kandidat, key=lambda f: (not f.startswith("best_model"), not f.endswith(".pt")))[0]
+    path = hf_hub_download(MODEL_REPO, nama, token=token)
+    if zipfile.is_zipfile(path):
+        with zipfile.ZipFile(path) as z:
+            # checkpoint torch sendiri juga berformat ZIP (berisi data.pkl); hanya ekstrak bila di dalamnya ada file .pt
+            isi_pt = [n for n in z.namelist() if n.endswith((".pt", ".pth"))]
+            if isi_pt:
+                tujuan = os.path.join(os.path.dirname(path), "_ekstrak")
+                path = z.extract(isi_pt[0], tujuan)
+    return path
+
+
 @st.cache_resource(show_spinner="Memuat model IndoBERT (hanya sekali, ±1 menit)...")
 def load_model():
     tok = AutoTokenizer.from_pretrained(BASE_MODEL)
     model = IndoBertSum(BASE_MODEL)
-    path = os.getenv("MODEL_FILE") or hf_hub_download(MODEL_REPO, "best_model.pt", token=os.getenv("HF_TOKEN"))
+    path = os.getenv("MODEL_FILE") or download_weights()
     model.load_state_dict(torch.load(path, map_location="cpu", weights_only=True))
     model.eval()
     return tok, model
